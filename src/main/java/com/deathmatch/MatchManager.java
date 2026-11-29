@@ -40,6 +40,8 @@ public final class MatchManager {
 	private static final int FINAL_SIZE = 10;     // border width when it has closed
 	private static final int COUNTDOWN_TICKS = 100; // 5 seconds
 
+	private static final String[] ROMAN = {"", "I", "II", "III", "IV", "V"};
+
 	// the End arena is built far away from the main island, so the dragon fight never starts
 	private static final int END_X = 600;
 	private static final int END_Y = 70;
@@ -59,6 +61,8 @@ public final class MatchManager {
 	private static long borderEndsAt;
 	private static long roundSeconds;
 	private static int strength;
+	private static boolean increasing;
+	private static int currentStrength;
 	private static int arenaSize;
 	private static boolean customSpread;
 	private static boolean cleanEndermen;
@@ -253,7 +257,8 @@ public final class MatchManager {
 	// ---------------------------------------------------------------- starting a round
 
 	/** Returns an error message, or null when the round has started. */
-	public static String start(MinecraftServer server, String arena, int minutes, int strengthLevel) {
+	public static String start(MinecraftServer server, String arena, int minutes, int strengthLevel,
+							   boolean increasingStrength) {
 		if (phase != Phase.IDLE) return "A deathmatch is already running. Use /deathmatch stop first.";
 		if (server.getPlayerList().getPlayers().isEmpty()) return "There are no players online.";
 
@@ -320,6 +325,8 @@ public final class MatchManager {
 		customSpread = custom;
 		roundSeconds = minutes * 60L;
 		strength = strengthLevel;
+		increasing = increasingStrength;
+		currentStrength = 0;
 
 		PARTICIPANTS.clear();
 		DEAD.clear();
@@ -367,11 +374,11 @@ public final class MatchManager {
 			ok(server, in + "spreadplayers " + num(cx) + " " + num(cz) + " 6 24 false @a");
 		}
 
-		// full health and food, and the strength level
+		// full health and food, and the strength level (with "increasing" it starts at none and grows during the round)
 		ok(server, "effect give @a minecraft:instant_health 1 10 true");
 		ok(server, "effect give @a minecraft:saturation 10 10 true");
 		ok(server, "effect clear @a minecraft:strength");
-		if (strength > 0) {
+		if (!increasing && strength > 0) {
 			ok(server, "effect give @a minecraft:strength infinite " + (strength - 1) + " true");
 		}
 
@@ -408,7 +415,10 @@ public final class MatchManager {
 		}
 
 		if (phase == Phase.COUNTDOWN && ticks >= fightAt) beginFight(server);
-		if (phase == Phase.RUNNING && ticks % 10 == 0) checkPlayers(server);
+		if (phase == Phase.RUNNING && ticks % 10 == 0) {
+			checkPlayers(server);
+			updateStrength(server);
+		}
 	}
 
 	private static void setBorder(MinecraftServer server, int size, long seconds) {
@@ -423,6 +433,20 @@ public final class MatchManager {
 		setBorder(server, FINAL_SIZE, roundSeconds);
 		borderEndsAt = ticks + roundSeconds * 20L;
 		phase = Phase.RUNNING;
+	}
+
+	/** "increasing": Strength I to V in five steps as the border closes (so /deathmatch speedup ramps it up faster too). */
+	private static void updateStrength(MinecraftServer server) {
+		if (!increasing) return;
+		long total = roundSeconds * 20L;
+		double progress = 1.0 - (double) (borderEndsAt - ticks) / total;
+		int target = (int) Math.min(5, Math.max(0, Math.floor(progress * 6)));
+		if (target <= currentStrength) return;
+
+		currentStrength = target;
+		ok(server, "effect give @a[gamemode=!spectator] minecraft:strength infinite " + (target - 1) + " true");
+		ok(server, "title @a actionbar {text:\"Strength " + ROMAN[target] + "!\",color:\"red\",bold:true}");
+		ok(server, "playsound minecraft:entity.lightning_bolt.thunder master @a");
 	}
 
 	public static void onDeath(LivingEntity entity) {
@@ -515,6 +539,8 @@ public final class MatchManager {
 		PARTICIPANTS.clear();
 		DEAD.clear();
 		OUT.clear();
+		increasing = false;
+		currentStrength = 0;
 		phase = Phase.IDLE;
 	}
 }
