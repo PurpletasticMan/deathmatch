@@ -6,6 +6,7 @@ import com.google.gson.JsonParser;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.LivingEntity;
@@ -33,27 +34,38 @@ public final class MatchManager {
 
 	public static final List<String> CUSTOM_ARENAS = List.of("custom_arena_1", "custom_arena_2", "custom_arena_3");
 	public static final List<String> ARENAS = List.of(
-			"custom_arena_1", "custom_arena_2", "custom_arena_3", "end", "plains_biome", "woodland_mansion");
+			"custom_arena_1", "custom_arena_2", "custom_arena_3", "spawn", "end", "plains_biome", "woodland_mansion");
 
 	public static final int DEFAULT_SIZE = 120;   // border width at the start, in blocks
 	private static final int FINAL_SIZE = 10;     // border width when it has closed
 	private static final int COUNTDOWN_TICKS = 100; // 5 seconds
 
+	// the End arena is built far away from the main island, so the dragon fight never starts
+	private static final int END_X = 600;
+	private static final int END_Y = 70;
+	private static final int END_Z = 600;
+	private static final int END_RADIUS = 50;
+
 	public record Arena(String dim, double x, double y, double z, int size) {}
 
-	private enum Phase { IDLE, COUNTDOWN, RUNNING }
+	private enum Phase { IDLE, PREPARING, COUNTDOWN, RUNNING }
 
 	private static CommandDispatcher<CommandSourceStack> dispatcher;
 	private static Phase phase = Phase.IDLE;
 	private static long ticks;
+	private static long prepareAt;
+	private static int prepareTries;
 	private static long fightAt;
 	private static long borderEndsAt;
 	private static long roundSeconds;
+	private static int strength;
+	private static int arenaSize;
+	private static boolean customSpread;
+	private static boolean cleanEndermen;
 	private static String dimId = "minecraft:overworld";
 	private static double cx;
 	private static double cy;
 	private static double cz;
-	private static boolean killDragon;
 
 	private static final Set<UUID> PARTICIPANTS = new LinkedHashSet<>();
 	private static final Set<UUID> DEAD = new HashSet<>();
@@ -175,6 +187,69 @@ public final class MatchManager {
 		return null;
 	}
 
+	// ---------------------------------------------------------------- the world spawn
+
+	/** Reads the overworld's spawn point (the game's names for this differ between versions, so try the known ones). */
+	private static BlockPos findSpawn(MinecraftServer server) {
+		Object level = server.overworld();
+		Object levelData = null;
+		try {
+			levelData = level.getClass().getMethod("getLevelData").invoke(level);
+		} catch (ReflectiveOperationException ignored) {
+			// try the level itself only
+		}
+		Object[] owners = {level, levelData};
+		String[] names = {"getRespawnData", "getSharedSpawnPos", "getSpawnPos", "getRespawnPosition"};
+		for (Object owner : owners) {
+			if (owner == null) continue;
+			for (String name : names) {
+				try {
+					BlockPos pos = toBlockPos(owner.getClass().getMethod(name).invoke(owner));
+					if (pos != null) return pos;
+				} catch (ReflectiveOperationException ignored) {
+					// not this one
+				}
+			}
+		}
+		return null;
+	}
+
+	private static BlockPos toBlockPos(Object value) {
+		Object current = value;
+		for (int depth = 0; current != null && depth < 4; depth++) {
+			if (current instanceof BlockPos pos) return pos;
+			try {
+				current = current.getClass().getMethod("pos").invoke(current);
+			} catch (ReflectiveOperationException e) {
+				return null;
+			}
+		}
+		return null;
+	}
+
+	// ---------------------------------------------------------------- the End arena
+
+	/** An end-stone island with obsidian pillars. Returns false if the area is not loaded yet. */
+	private static boolean buildEndIsland(MinecraftServer server) {
+		String in = inDim();
+		boolean first = true;
+		for (int dz = -END_RADIUS; dz <= END_RADIUS; dz++) {
+			int half = (int) Math.floor(Math.sqrt((double) END_RADIUS * END_RADIUS - (double) dz * dz));
+			boolean done = ok(server, in + "fill " + (END_X - half) + " " + (END_Y - 2) + " " + (END_Z + dz) + " "
+					+ (END_X + half) + " " + END_Y + " " + (END_Z + dz) + " minecraft:end_stone");
+			if (first && !done) return false; // the chunks are not loaded yet, try again shortly
+			first = false;
+		}
+		for (int k = 0; k < 8; k++) {
+			double a = k * Math.PI / 4;
+			int px = END_X + (int) Math.round(30 * Math.cos(a));
+			int pz = END_Z + (int) Math.round(30 * Math.sin(a));
+			ok(server, in + "fill " + px + " " + (END_Y + 1) + " " + pz + " " + (px + 1) + " " + (END_Y + 8)
+					+ " " + (pz + 1) + " minecraft:obsidian");
+		}
+		return true;
+	}
+
 	// ---------------------------------------------------------------- starting a round
 
 	/** Returns an error message, or null when the round has started. */
@@ -188,12 +263,27 @@ public final class MatchManager {
 		double z;
 		int size = DEFAULT_SIZE;
 		boolean custom = false;
+		boolean end = false;
 
 		if (arena.equals("end")) {
 			dim = "minecraft:the_end";
-			x = 0;
-			y = 90;
-			z = 0;
+			x = END_X + 0.5;
+			y = END_Y + 2;
+			z = END_Z + 0.5;
+			size = END_RADIUS * 2;
+			end = true;
+		} else if (arena.equals("spawn")) {
+			BlockPos spawn = findSpawn(server);
+			if (spawn == null) {
+				x = 0.5;
+				z = 0.5;
+				ok(server, "tellraw @a {text:\"Could not read the world spawn, so the center of the world (0, 0) is used.\",color:\"yellow\"}");
+			} else {
+				x = spawn.getX() + 0.5;
+				z = spawn.getZ() + 0.5;
+			}
+			dim = "minecraft:overworld";
+			y = 200;
 		} else if (arena.equals("plains_biome") || arena.equals("woodland_mansion")) {
 			boolean mansion = arena.equals("woodland_mansion");
 			double[] spot = findBiome(server, mansion ? "minecraft:dark_forest" : "minecraft:plains");
@@ -226,8 +316,10 @@ public final class MatchManager {
 		cx = x;
 		cy = y;
 		cz = z;
+		arenaSize = size;
+		customSpread = custom;
 		roundSeconds = minutes * 60L;
-		killDragon = arena.equals("end");
+		strength = strengthLevel;
 
 		PARTICIPANTS.clear();
 		DEAD.clear();
@@ -236,42 +328,57 @@ public final class MatchManager {
 			PARTICIPANTS.add(p.getUUID());
 		}
 
+		if (end) {
+			// load the area, then build the island a moment later
+			cleanEndermen = true;
+			ok(server, "execute in minecraft:the_end run forceload add " + (END_X - 64) + " " + (END_Z - 64)
+					+ " " + (END_X + 64) + " " + (END_Z + 64));
+			ok(server, "tellraw @a {text:\"Preparing the arena...\",color:\"yellow\"}");
+			prepareAt = ticks + 40;
+			prepareTries = 0;
+			phase = Phase.PREPARING;
+			return null;
+		}
+
+		launch(server);
+		return null;
+	}
+
+	/** Border, teleport, effects, and the 5 second countdown. */
+	private static void launch(MinecraftServer server) {
 		String in = inDim();
 
 		// the border first, so players land inside it
-		ok(server, in + "worldborder center " + num(x) + " " + num(z));
-		ok(server, in + "worldborder set " + size);
+		ok(server, in + "worldborder center " + num(cx) + " " + num(cz));
+		ok(server, in + "worldborder set " + arenaSize);
 		ok(server, in + "worldborder damage buffer 0");
 		ok(server, in + "worldborder damage amount 1");
 		ok(server, in + "worldborder warning distance 10");
 
 		// everyone to the arena, spread out
 		ok(server, "gamemode survival @a");
-		ok(server, in + "tp @a " + num(x) + " " + num(y) + " " + num(z));
+		ok(server, in + "tp @a " + num(cx) + " " + num(cy) + " " + num(cz));
 		ok(server, "effect give @a minecraft:slow_falling 20 0 true");
 		ok(server, "effect give @a minecraft:resistance 10 4 true");
-		if (custom) {
-			ok(server, in + "spreadplayers " + num(x) + " " + num(z) + " 3 10 under "
-					+ (int) Math.ceil(y + 4) + " false @a");
+		if (customSpread) {
+			ok(server, in + "spreadplayers " + num(cx) + " " + num(cz) + " 3 10 under "
+					+ (int) Math.ceil(cy + 4) + " false @a");
 		} else {
-			ok(server, in + "spreadplayers " + num(x) + " " + num(z) + " 6 24 false @a");
+			ok(server, in + "spreadplayers " + num(cx) + " " + num(cz) + " 6 24 false @a");
 		}
 
 		// full health and food, and the strength level
 		ok(server, "effect give @a minecraft:instant_health 1 10 true");
 		ok(server, "effect give @a minecraft:saturation 10 10 true");
 		ok(server, "effect clear @a minecraft:strength");
-		if (strengthLevel > 0) {
-			ok(server, "effect give @a minecraft:strength infinite " + (strengthLevel - 1) + " true");
+		if (strength > 0) {
+			ok(server, "effect give @a minecraft:strength infinite " + (strength - 1) + " true");
 		}
-
-		if (killDragon) ok(server, "kill @e[type=minecraft:ender_dragon]");
 
 		ok(server, "tellraw @a {text:\"Deathmatch starts in 5 seconds!\",color:\"yellow\",bold:true}");
 
 		phase = Phase.COUNTDOWN;
 		fightAt = ticks + COUNTDOWN_TICKS;
-		return null;
 	}
 
 	// ---------------------------------------------------------------- during the round
@@ -280,7 +387,25 @@ public final class MatchManager {
 		ticks++;
 		if (phase == Phase.IDLE) return;
 
-		if (killDragon && ticks % 20 == 0) ok(server, "kill @e[type=minecraft:ender_dragon]");
+		if (phase == Phase.PREPARING) {
+			if (ticks >= prepareAt) {
+				if (buildEndIsland(server)) {
+					launch(server);
+				} else if (++prepareTries >= 6) {
+					ok(server, "tellraw @a {text:\"Could not build the End arena. Try /deathmatch again.\",color:\"red\"}");
+					reset(server);
+				} else {
+					prepareAt = ticks + 20;
+				}
+			}
+			return;
+		}
+
+		// no endermen on the End arena
+		if (cleanEndermen && ticks % 20 == 0) {
+			ok(server, "execute in minecraft:the_end run kill @e[type=minecraft:enderman,x=" + (END_X - 70)
+					+ ",y=0,z=" + (END_Z - 70) + ",dx=140,dy=320,dz=140]");
+		}
 
 		if (phase == Phase.COUNTDOWN && ticks >= fightAt) beginFight(server);
 		if (phase == Phase.RUNNING && ticks % 10 == 0) checkPlayers(server);
@@ -382,10 +507,14 @@ public final class MatchManager {
 		for (UUID id : OUT) {
 			ok(server, "gamemode survival " + id);
 		}
+		if (cleanEndermen) {
+			ok(server, "execute in minecraft:the_end run forceload remove " + (END_X - 64) + " " + (END_Z - 64)
+					+ " " + (END_X + 64) + " " + (END_Z + 64));
+			cleanEndermen = false;
+		}
 		PARTICIPANTS.clear();
 		DEAD.clear();
 		OUT.clear();
-		killDragon = false;
 		phase = Phase.IDLE;
 	}
 }
