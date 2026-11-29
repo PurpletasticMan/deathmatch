@@ -17,6 +17,7 @@ import net.minecraft.server.level.ServerPlayer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Locale;
 import java.util.stream.Stream;
 
 public class DeathmatchMod implements ModInitializer {
@@ -43,7 +44,7 @@ public class DeathmatchMod implements ModInitializer {
 								.suggests((c, b) -> SharedSuggestionProvider.suggest(MatchManager.COLORS.stream(), b))
 								.executes(ctx -> startVideo(ctx, StringArgumentType.getString(ctx, "color"))))));
 
-		// /deathmatch <arena> <minutes> <strength>
+		// /deathmatch <arena> <minutes> <strength 0-5 or increasing>
 		// /deathmatch speedup | stop | setarena <custom_arena_N> [size]
 		d.register(Commands.literal("deathmatch")
 				.requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
@@ -59,8 +60,9 @@ public class DeathmatchMod implements ModInitializer {
 						.suggests((c, b) -> SharedSuggestionProvider.suggest(MatchManager.ARENAS.stream(), b))
 						.then(Commands.argument("minutes", IntegerArgumentType.integer(1, 120))
 								.suggests((c, b) -> SharedSuggestionProvider.suggest(Stream.of("5", "10", "15", "20", "25", "30"), b))
-								.then(Commands.argument("strength", IntegerArgumentType.integer(0, 5))
-										.suggests((c, b) -> SharedSuggestionProvider.suggest(Stream.of("0", "1", "2", "3", "4", "5"), b))
+								.then(Commands.argument("strength", StringArgumentType.word())
+										.suggests((c, b) -> SharedSuggestionProvider.suggest(
+												Stream.of("0", "1", "2", "3", "4", "5", "increasing"), b))
 										.executes(DeathmatchMod::startMatch)))));
 	}
 
@@ -78,9 +80,26 @@ public class DeathmatchMod implements ModInitializer {
 		CommandSourceStack source = ctx.getSource();
 		String arena = StringArgumentType.getString(ctx, "arena");
 		int minutes = IntegerArgumentType.getInteger(ctx, "minutes");
-		int strength = IntegerArgumentType.getInteger(ctx, "strength");
+		String strengthText = StringArgumentType.getString(ctx, "strength").toLowerCase(Locale.ROOT);
 
-		String error = MatchManager.start(source.getServer(), arena, minutes, strength);
+		int strength = 0;
+		boolean increasing = false;
+		if (strengthText.equals("increasing")) {
+			increasing = true;
+		} else {
+			try {
+				strength = Integer.parseInt(strengthText);
+			} catch (NumberFormatException e) {
+				source.sendFailure(Component.literal("Strength must be 0 to 5, or increasing."));
+				return 0;
+			}
+			if (strength < 0 || strength > 5) {
+				source.sendFailure(Component.literal("Strength must be 0 to 5, or increasing."));
+				return 0;
+			}
+		}
+
+		String error = MatchManager.start(source.getServer(), arena, minutes, strength, increasing);
 		if (error != null) {
 			source.sendFailure(Component.literal(error));
 			return 0;
