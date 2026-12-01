@@ -42,21 +42,13 @@ public final class MatchManager {
 
 	private static final String[] ROMAN = {"", "I", "II", "III", "IV", "V"};
 
-	// the End arena is built far away from the main island, so the dragon fight never starts
-	private static final int END_X = 600;
-	private static final int END_Y = 70;
-	private static final int END_Z = 600;
-	private static final int END_RADIUS = 50;
-
 	public record Arena(String dim, double x, double y, double z, int size) {}
 
-	private enum Phase { IDLE, PREPARING, COUNTDOWN, RUNNING }
+	private enum Phase { IDLE, COUNTDOWN, RUNNING }
 
 	private static CommandDispatcher<CommandSourceStack> dispatcher;
 	private static Phase phase = Phase.IDLE;
 	private static long ticks;
-	private static long prepareAt;
-	private static int prepareTries;
 	private static long fightAt;
 	private static long borderEndsAt;
 	private static long roundSeconds;
@@ -65,7 +57,8 @@ public final class MatchManager {
 	private static int currentStrength;
 	private static int arenaSize;
 	private static boolean customSpread;
-	private static boolean cleanEndermen;
+	private static boolean endArena;       // true during an End round: no dragon, no exit portal
+	private static long endCleanupUntil;
 	private static String dimId = "minecraft:overworld";
 	private static double cx;
 	private static double cy;
@@ -231,27 +224,21 @@ public final class MatchManager {
 		return null;
 	}
 
-	// ---------------------------------------------------------------- the End arena
+	// ---------------------------------------------------------------- the End: no dragon, no exit portal
 
-	/** An end-stone island with obsidian pillars. Returns false if the area is not loaded yet. */
-	private static boolean buildEndIsland(MinecraftServer server) {
-		String in = inDim();
-		boolean first = true;
-		for (int dz = -END_RADIUS; dz <= END_RADIUS; dz++) {
-			int half = (int) Math.floor(Math.sqrt((double) END_RADIUS * END_RADIUS - (double) dz * dz));
-			boolean done = ok(server, in + "fill " + (END_X - half) + " " + (END_Y - 2) + " " + (END_Z + dz) + " "
-					+ (END_X + half) + " " + END_Y + " " + (END_Z + dz) + " minecraft:end_stone");
-			if (first && !done) return false; // the chunks are not loaded yet, try again shortly
-			first = false;
+	/**
+	 * Killing the dragon makes the game build the exit portal (bedrock ring, portal, pillar, torches, egg) in the
+	 * middle of the island. This finds it and puts plain end stone back.
+	 */
+	private static void removeExitPortal(MinecraftServer server) {
+		for (int y = 40; y <= 110; y++) {
+			if (ok(server, "execute in minecraft:the_end if block 1 " + y + " 0 minecraft:end_portal")) {
+				String in = "execute in minecraft:the_end run ";
+				ok(server, in + "fill -4 " + y + " -4 4 " + (y + 8) + " 4 minecraft:air");
+				ok(server, in + "fill -4 " + (y - 1) + " -4 4 " + (y - 1) + " 4 minecraft:end_stone");
+				return;
+			}
 		}
-		for (int k = 0; k < 8; k++) {
-			double a = k * Math.PI / 4;
-			int px = END_X + (int) Math.round(30 * Math.cos(a));
-			int pz = END_Z + (int) Math.round(30 * Math.sin(a));
-			ok(server, in + "fill " + px + " " + (END_Y + 1) + " " + pz + " " + (px + 1) + " " + (END_Y + 8)
-					+ " " + (pz + 1) + " minecraft:obsidian");
-		}
-		return true;
 	}
 
 	// ---------------------------------------------------------------- starting a round
@@ -271,11 +258,12 @@ public final class MatchManager {
 		boolean end = false;
 
 		if (arena.equals("end")) {
+			// the real End island
 			dim = "minecraft:the_end";
-			x = END_X + 0.5;
-			y = END_Y + 2;
-			z = END_Z + 0.5;
-			size = END_RADIUS * 2;
+			x = 0.5;
+			y = 120;
+			z = 0.5;
+			size = 120;
 			end = true;
 		} else if (arena.equals("spawn")) {
 			BlockPos spawn = findSpawn(server);
@@ -323,6 +311,8 @@ public final class MatchManager {
 		cz = z;
 		arenaSize = size;
 		customSpread = custom;
+		endArena = end;
+		endCleanupUntil = ticks + 1200; // keep looking for the exit portal for a minute
 		roundSeconds = minutes * 60L;
 		strength = strengthLevel;
 		increasing = increasingStrength;
@@ -333,18 +323,6 @@ public final class MatchManager {
 		OUT.clear();
 		for (ServerPlayer p : server.getPlayerList().getPlayers()) {
 			PARTICIPANTS.add(p.getUUID());
-		}
-
-		if (end) {
-			// load the area, then build the island a moment later
-			cleanEndermen = true;
-			ok(server, "execute in minecraft:the_end run forceload add " + (END_X - 64) + " " + (END_Z - 64)
-					+ " " + (END_X + 64) + " " + (END_Z + 64));
-			ok(server, "tellraw @a {text:\"Preparing the arena...\",color:\"yellow\"}");
-			prepareAt = ticks + 40;
-			prepareTries = 0;
-			phase = Phase.PREPARING;
-			return null;
 		}
 
 		launch(server);
@@ -394,24 +372,12 @@ public final class MatchManager {
 		ticks++;
 		if (phase == Phase.IDLE) return;
 
-		if (phase == Phase.PREPARING) {
-			if (ticks >= prepareAt) {
-				if (buildEndIsland(server)) {
-					launch(server);
-				} else if (++prepareTries >= 6) {
-					ok(server, "tellraw @a {text:\"Could not build the End arena. Try /deathmatch again.\",color:\"red\"}");
-					reset(server);
-				} else {
-					prepareAt = ticks + 20;
-				}
+		// the End arena: the dragon is killed as soon as it appears, and its exit portal is cleared away
+		if (endArena && ticks % 10 == 0) {
+			if (ok(server, "kill @e[type=minecraft:ender_dragon]")) {
+				endCleanupUntil = ticks + 400; // a dragon was just killed, so a portal is about to appear
 			}
-			return;
-		}
-
-		// no endermen on the End arena
-		if (cleanEndermen && ticks % 20 == 0) {
-			ok(server, "execute in minecraft:the_end run kill @e[type=minecraft:enderman,x=" + (END_X - 70)
-					+ ",y=0,z=" + (END_Z - 70) + ",dx=140,dy=320,dz=140]");
+			if (ticks <= endCleanupUntil && ticks % 20 == 0) removeExitPortal(server);
 		}
 
 		if (phase == Phase.COUNTDOWN && ticks >= fightAt) beginFight(server);
@@ -531,16 +497,12 @@ public final class MatchManager {
 		for (UUID id : OUT) {
 			ok(server, "gamemode survival " + id);
 		}
-		if (cleanEndermen) {
-			ok(server, "execute in minecraft:the_end run forceload remove " + (END_X - 64) + " " + (END_Z - 64)
-					+ " " + (END_X + 64) + " " + (END_Z + 64));
-			cleanEndermen = false;
-		}
 		PARTICIPANTS.clear();
 		DEAD.clear();
 		OUT.clear();
 		increasing = false;
 		currentStrength = 0;
+		endArena = false;
 		phase = Phase.IDLE;
 	}
 }
